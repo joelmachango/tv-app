@@ -1,11 +1,16 @@
-import { el } from './ui.js';
+import { button, el } from './ui.js';
 import { Grid } from './focus.js';
 import { clock, metaLine, seconds } from './format.js';
-import { cueAt, parseVtt } from './subtitles.js';
+import { cueAt, parseVtt, pickSubtitle } from './subtitles.js';
 import { chooseStream, CONVERT, detect, deviceProfile, isTextSubtitle, ORIGINAL, parseAgent, playbackRequest, REPACKAGE, startLevel } from './profile.js';
 
 const REPORT_EVERY = 10000;
 const START_LIMIT = 25000; // A file that shows no picture by then counts as failed.
+const NEXT_AT = 25; // Seconds before the end when the next episode is offered.
+const SUBTITLE_WAITS = [0, 5000, 10000, 20000]; // The first request often fails while the server digs them out of the file.
+const REFUSED_TRIES = 8; // One stream per account: the last one can count for a minute after it closed.
+const SIZES = ['Small', 'Medium', 'Large'];
+const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const HOW = { [ORIGINAL]: 'Original file', [REPACKAGE]: 'Repackaged by the server', [CONVERT]: 'Converted by the server' };
 
 export function deviceCaps() {
@@ -24,10 +29,18 @@ export class Player {
     this.caps = deviceCaps();
     this.cues = [];
     this.run = 0;
+    this.wantsBack = true;
+    this.refused = 0;
+    this.prefs = { on: true, language: 'eng', size: 'Medium', ...app.saved.subtitles };
 
-    this.video = el('video');
+    // Outside the scaled stage and under it: some TVs draw video on a layer
+    // of its own that ignores CSS transforms, which showed it zoomed in.
+    this.video = el('video', 'film');
+    document.body.insertBefore(this.video, document.body.firstChild);
     this.video.setAttribute('playsinline', '');
-    this.captions = el('div', 'captions');
+    this.captions = el('div', `captions ${this.prefs.size}`);
+    this.note = el('div', 'note');
+    this.buttons = el('div', 'controls');
     this.how = el('div', 'how dim');
     this.played = el('div', 'played');
     this.buffered = el('div', 'buffered');
@@ -39,24 +52,26 @@ export class Player {
     this.osd = el('div', 'osd', [
       el('div', 'heading', [el('b', 'clip', item.SeriesName || item.Name), el('span', 'dim', episode ? metaLine({ ...item, UserData: null, RunTimeTicks: 0, Genres: null }) : String(item.ProductionYear || ''))]),
       this.how,
-      el('div', 'line', [this.buffered, this.played, this.knob]),
+      this.line = el('div', 'line', [this.buffered, this.played, this.knob]),
       el('div', 'times', [this.now, this.left]),
-      el('div', 'hint dim', 'OK pause  ·  Left and right skip  ·  Down sound and subtitles  ·  Back leave'),
+      this.buttons,
     ]);
-    this.node = el('div', 'page player', [this.video, this.captions, this.osd, this.state]);
+    this.node = el('div', 'page player', [this.captions, this.osd, this.state, this.note]);
+    this.controls = this.makeControls();
 
     const on = (name, act) => this.video.addEventListener(name, act);
-    on('playing', () => { this.started = true; clearTimeout(this.startTimer); this.say(''); this.wake(); this.draw(); });
+    on('playing', () => { this.started = true; clearTimeout(this.startTimer); this.say(''); this.wake(); this.draw(); this.begun(); });
     on('waiting', () => this.say('Buffering…'));
-    on('pause', () => { if (!this.leaving && !this.video.ended) { this.say('Paused'); this.progress('pause'); } });
-    on('play', () => { if (this.started) { this.say(''); this.progress('unpause'); } });
+    on('pause', () => { this.playLabel(); if (!this.leaving && !this.video.ended) { this.say('Paused'); this.progress('pause'); } });
+    on('play', () => { this.playLabel(); if (this.started) { this.say(''); this.progress('unpause'); } });
     on('seeked', () => { if (this.started) { if (!this.video.paused) this.say(''); this.progress('timeupdate'); } });
     on('timeupdate', () => {
       if (!this.started || this.target != null) return;
       if (!this.video.seeking) this.position = this.video.currentTime;
       this.draw();
+      this.offerNext();
     });
-    on('ended', () => { this.position = this.duration; this.leave(); });
+    on('ended', () => { this.position = this.duration; if (this.next && !this.declined) this.playNext(); else this.leave(); });
     on('error', () => { if (this.play && !this.hls) this.failed(); });
     // Power off or the Home button: the last position still has to reach Emby.
     this.onHide = () => { if (document.visibilityState === 'hidden') this.stop({ keepalive: true }); };
@@ -89,6 +104,7 @@ export class Player {
         const first = this.audio.find((s) => s.Index === this.source.DefaultAudioStreamIndex) || this.audio.find((s) => s.IsDefault) || this.audio[0];
         this.defaultAudio = first && first.Index;
         this.audioIndex = this.defaultAudio;
+        if (this.prefs.on) this.subtitle = pickSubtitle(this.subtitles, this.prefs.language);
       }
       const burn = this.subtitle && !isTextSubtitle(this.subtitle) ? this.subtitle.Index : null;
       const level = Math.max(this.level, startLevel({ defaultAudio: this.defaultAudio, audioIndex: this.audioIndex, burnSubtitle: burn }));
@@ -98,7 +114,13 @@ export class Player {
       if (run !== this.run) return;
       const source = (info.MediaSources || []).find((s) => s.Id === this.source.Id) || (info.MediaSources || [])[0];
       const stream = source && chooseStream(source, level, deviceProfile(this.caps, level).TranscodingProfiles[0].VideoCodec);
-      if (!stream) throw new Error('This account may not play this title on the server.');
+      if (!stream && info.ErrorCode !== 'NoCompatibleStream' && this.refused < REFUSED_TRIES) {
+        this.refused++;
+        this.say('Waiting for the server to free your stream…');
+        this.waitTimer = setTimeout(() => { if (run === this.run && !this.leaving) this.load(); }, 8000);
+        return;
+      }
+      if (!stream) throw new Error('The server would not play this. Your account may be in use on another screen.');
       this.play = { itemId: this.item.Id, sourceId: source.Id, playSessionId: info.PlaySessionId, method: stream.method };
       this.usedLevel = stream.level;
       this.how.textContent = HOW[stream.level];
@@ -198,7 +220,10 @@ export class Player {
   closed() {
     this.leaving = true;
     this.stop();
+    this.video.remove();
     clearTimeout(this.hideTimer);
+    clearTimeout(this.waitTimer);
+    clearTimeout(this.nextTimer);
     document.removeEventListener('visibilitychange', this.onHide);
     document.removeEventListener('visibilitychange', this.onShow);
     window.removeEventListener('pagehide', this.onUnload);
@@ -208,8 +233,105 @@ export class Player {
   wake() {
     this.node.classList.add('shown');
     clearTimeout(this.hideTimer);
-    this.hideTimer = setTimeout(() => { if (!this.video.paused && this.target == null) this.node.classList.remove('shown'); }, 4000);
+    this.hideTimer = setTimeout(() => { if (!this.video.paused && this.target == null) this.hide(); }, this.controlling ? 8000 : 4000);
     this.draw();
+  }
+
+  hide() {
+    this.node.classList.remove('shown');
+    if (this.controlling) this.leaveControls();
+  }
+
+  // --- Pointer ---
+  onPoint(target) {
+    this.wake();
+    if (this.panel || this.card || this.controlling || !this.play) return;
+    if (this.buttons.contains(target)) this.enterControls();
+  }
+
+  /** On the time line: go there. Beside an open panel: close it. Anywhere else: pause or play. */
+  onClick(event) {
+    if (this.panel) { if (!this.panel.contains(event.target)) this.closePanel(); return; }
+    if (this.line.contains(event.target)) {
+      const box = this.line.getBoundingClientRect();
+      const to = ((event.clientX - box.left) / box.width) * this.duration;
+      this.skip(to - (this.target != null ? this.target : this.position));
+    } else if (this.play && !this.card) this.toggle();
+  }
+
+  makeControls() {
+    const list = [button('Pause', () => { if (this.play) this.toggle(); }), button('Start over', () => this.skip(-this.duration)),
+      button('Back 2 min', () => this.skip(-120)), button('Subtitles and sound', () => { if (this.source) this.openPanel(); })];
+    this.buttons.append(...list.map((b) => b.node));
+    return list;
+  }
+
+  playLabel() { this.controls[0].node.textContent = this.video.paused ? 'Play' : 'Pause'; }
+
+  enterControls() {
+    this.controlling = true;
+    this.grid = new Grid([{ items: this.controls }]);
+    this.app.focus();
+    this.wake();
+  }
+
+  leaveControls() {
+    this.controlling = false;
+    this.grid = null;
+    this.app.focus();
+  }
+
+  // --- Next episode ---
+  /** Runs once the picture is moving, so nothing here delays the start. */
+  begun() {
+    this.refused = 0;
+    if (this.subtitle && isTextSubtitle(this.subtitle) && !this.cues.length && this.fetching !== this.subtitle) this.fetchCues(this.subtitle);
+    if (this.asked) return;
+    this.asked = true;
+    this.nextTimer = setTimeout(() => {
+      this.emby.nextEpisode(this.item).then((next) => {
+        if (!next || this.leaving) return;
+        this.next = next;
+        const b = button('Next episode', () => this.playNext());
+        this.controls.push(b);
+        this.buttons.append(b.node);
+      }).catch(() => {}); // Without it the player simply closes at the end.
+    }, 3000);
+  }
+
+  offerNext() {
+    const left = this.duration - this.position;
+    if (this.card) {
+      if (left > NEXT_AT + 5) this.closeNext(); else this.count.textContent = `Next episode in ${Math.max(0, Math.ceil(left))}`;
+      return;
+    }
+    if (!this.next || this.declined || this.panel || left > NEXT_AT || this.duration < 120) return;
+    if (this.controlling) this.leaveControls();
+    this.count = el('small', 'dim');
+    const row = [button('Play now', () => this.playNext(), 'play'), button('Not now', () => { this.declined = true; this.closeNext(); })];
+    this.card = el('div', 'next', [this.count, el('b', 'clip', this.next.Name), el('div', '', row.map((b) => b.node))]);
+    this.node.append(this.card);
+    this.node.classList.add('ending');
+    this.grid = new Grid([{ items: row }]);
+    this.app.focus();
+    this.offerNext();
+  }
+
+  closeNext() {
+    this.card.remove();
+    this.node.classList.remove('ending');
+    this.card = null;
+    this.grid = null;
+    this.app.focus();
+  }
+
+  async playNext() {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.run++;
+    this.say('Loading the next episode…');
+    await Promise.race([this.stop(), pause(3000)]);
+    if (this.app.page === this) this.app.playNext(this.next);
   }
 
   draw() {
@@ -254,6 +376,14 @@ export class Player {
       if (name === 'back' || name === 'left') { this.closePanel(); return true; }
       return !['up', 'down', 'ok'].includes(name);
     }
+    if (this.card) {
+      if (name === 'back') { this.declined = true; this.closeNext(); return true; }
+      if (['left', 'right', 'ok'].includes(name)) return false;
+    } else if (this.controlling) {
+      if (name === 'back') { this.hide(); return true; }
+      if (name === 'up') { this.leaveControls(); this.wake(); return true; }
+      if (['left', 'right', 'ok'].includes(name)) { this.wake(); return false; }
+    }
     const repeat = !!(event && event.repeat);
     switch (name) {
       case 'ok': case 'playpause': if (!repeat && this.play) this.toggle(); break;
@@ -261,8 +391,7 @@ export class Player {
       case 'pause': this.toggle(false); break;
       case 'left': case 'rewind': this.skip(-10, repeat); break;
       case 'right': case 'forward': this.skip(30, repeat); break;
-      case 'up': this.wake(); break;
-      case 'down': if (this.source) this.openPanel(); break;
+      case 'up': case 'down': if (this.play && !this.card && !this.controlling) this.enterControls(); break;
       case 'stop': case 'back': this.leave(); break;
       default:
     }
@@ -271,15 +400,20 @@ export class Player {
 
   // --- Sound and subtitles ---
   openPanel() {
+    if (this.controlling) this.leaveControls();
     const option = (label, selected, act) => ({
       node: el('div', `option clip${selected ? ' selected' : ''}`, label), onOk: () => { this.closePanel(); if (!selected) act(); },
     });
     const name = (s) => s.DisplayTitle || s.Language || s.Codec;
+    // The viewer's own language first: some files carry forty.
+    const own = (s) => s === this.subtitle || s.Language === this.prefs.language;
+    const mine = this.subtitles.filter(own).concat(this.subtitles.filter((s) => !own(s)));
     const audio = this.audio.map((s) => option(name(s), s.Index === this.audioIndex, () => { this.audioIndex = s.Index; this.restart(); }));
-    const subtitles = [option('Off', !this.subtitle, () => this.setSubtitle(null))].concat(this.subtitles.map((s) =>
-      option(name(s) + (isTextSubtitle(s) ? '' : ' (server must convert)'), this.subtitle === s, () => this.setSubtitle(s))));
-    const all = audio.concat(subtitles);
-    const inner = el('div', '', [el('h3', '', 'Sound'), ...audio.map((o) => o.node), el('h3', '', 'Subtitles'), ...subtitles.map((o) => o.node)]);
+    const subtitles = [option('Off', !this.subtitle, () => this.chooseSubtitle(null))].concat(mine.map((s) =>
+      option(name(s) + (isTextSubtitle(s) ? '' : ' (server must convert)'), this.subtitle === s, () => this.chooseSubtitle(s))));
+    const sizes = SIZES.map((size) => option(size, size === this.prefs.size, () => this.remember({ size })));
+    const all = subtitles.concat(sizes, audio);
+    const inner = el('div', '', [el('h3', '', 'Subtitles'), ...subtitles.map((o) => o.node), el('h3', '', 'Subtitle size'), ...sizes.map((o) => o.node), el('h3', '', 'Sound'), ...audio.map((o) => o.node)]);
     this.panel = el('div', 'tracks', inner);
     this.node.append(this.panel);
     this.grid = new Grid(all.map((o) => ({ items: [o] })));
@@ -298,20 +432,49 @@ export class Player {
     this.app.focus();
   }
 
+  /** Kept on this TV for the next title. */
+  remember(change) {
+    this.prefs = { ...this.prefs, ...change };
+    this.app.save({ subtitles: this.prefs });
+    this.captions.className = `captions ${this.prefs.size}`;
+  }
+
+  chooseSubtitle(stream) {
+    this.remember(stream && stream.Language ? { on: true, language: stream.Language } : { on: !!stream });
+    return this.setSubtitle(stream);
+  }
+
+  async fetchCues(stream) {
+    this.fetching = stream;
+    const wanted = () => this.subtitle === stream && !this.leaving;
+    for (const wait of SUBTITLE_WAITS) {
+      if (wait) await pause(wait);
+      if (!wanted()) return;
+      this.note.textContent = 'Loading subtitles…';
+      try {
+        const cues = parseVtt(await this.emby.subtitle(this.item.Id, this.source.Id, stream.Index));
+        if (!wanted()) return;
+        if (cues.length) { this.cues = cues; this.note.textContent = ''; this.fetching = null; this.draw(); return; }
+      } catch (error) { /* Try again after the next wait. */ }
+    }
+    if (!wanted()) return;
+    this.fetching = null;
+    this.subtitle = null;
+    this.note.textContent = 'Subtitles could not be loaded.';
+    setTimeout(() => { this.note.textContent = ''; }, 4000);
+  }
+
   async setSubtitle(stream) {
     const burned = (s) => !!s && !isTextSubtitle(s);
     const reload = burned(this.subtitle) || burned(stream);
     this.subtitle = stream;
     this.cues = [];
+    this.fetching = null;
+    this.note.textContent = '';
     this.draw();
     if (reload) this.restart();
     if (!stream || burned(stream)) return;
-    try {
-      const cues = parseVtt(await this.emby.subtitle(this.item.Id, this.source.Id, stream.Index));
-      if (this.subtitle === stream) this.cues = cues;
-    } catch (error) {
-      if (this.subtitle === stream) { this.subtitle = null; this.say('Subtitles could not be loaded.'); setTimeout(() => this.say(this.video.paused ? 'Paused' : ''), 3000); }
-    }
+    await this.fetchCues(stream);
   }
 
   async restart() {

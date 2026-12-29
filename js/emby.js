@@ -134,6 +134,22 @@ export class Emby {
     });
   }
 
+  // --- Library and search ---
+  async browse(library, { sortBy, order, start, limit }) {
+    return (await this.get(`/Users/${this.userId}/Items`, {
+      ParentId: library.Id, Recursive: true, IncludeItemTypes: String(library.CollectionType).toLowerCase() === 'movies' ? 'Movie' : 'Series',
+      SortBy: sortBy === 'SortName' ? sortBy : `${sortBy},SortName`, SortOrder: order, StartIndex: start, Limit: limit,
+      Fields: CARD_FIELDS, EnableTotalRecordCount: false, ...ROW_IMAGES,
+    })).Items;
+  }
+
+  async search(text) {
+    return (await this.get(`/Users/${this.userId}/Items`, {
+      SearchTerm: text, Recursive: true, IncludeItemTypes: 'Movie,Series', Limit: 24,
+      Fields: CARD_FIELDS, EnableTotalRecordCount: false, ...ROW_IMAGES,
+    })).Items;
+  }
+
   // --- Title page ---
   item(id) { return this.get(`/Users/${this.userId}/Items/${id}`, { Fields: DETAIL_FIELDS }); }
 
@@ -145,6 +161,20 @@ export class Emby {
     return (await this.get(`/Shows/${seriesId}/Episodes`, {
       UserId: this.userId, SeasonId: seasonId, Fields: CARD_FIELDS, ...ROW_IMAGES,
     })).Items;
+  }
+
+  /** The episode after this one, in this season or the next. Null at the end. */
+  async nextEpisode(item) {
+    if (item.Type !== 'Episode' || !item.SeriesId || !item.SeasonId) return null;
+    const real = (e) => e.LocationType !== 'Virtual';
+    const episodes = await this.episodes(item.SeriesId, item.SeasonId);
+    const at = episodes.findIndex((e) => e.Id === item.Id);
+    if (at < 0) return null;
+    const next = episodes.slice(at + 1).find(real);
+    if (next || !item.ParentIndexNumber) return next || null; // Specials lead nowhere.
+    const season = (await this.seasons(item.SeriesId)).filter((s) => s.IndexNumber > item.ParentIndexNumber)
+      .sort((a, b) => a.IndexNumber - b.IndexNumber)[0];
+    return (season && (await this.episodes(item.SeriesId, season.Id)).find(real)) || null;
   }
 
   setPlayed(id, played) {

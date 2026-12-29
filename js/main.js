@@ -1,11 +1,14 @@
 import { Emby, normalizeServer } from './emby.js';
 import { Grid } from './focus.js';
 import { listen } from './keys.js';
+import { Pointer } from './pointer.js';
 import { button, el } from './ui.js';
 import { SignIn } from './signin.js';
 import { Home } from './home.js';
 import { Title } from './title.js';
 import { Player } from './player.js';
+import { Library } from './library.js';
+import { Search } from './search.js';
 
 const STORE = 'silo-emby';
 const stage = document.getElementById('stage');
@@ -33,7 +36,8 @@ class App {
     }
     this.pages = [];
     this.focused = null;
-    listen((name, event) => this.key(name, event));
+    this.pointer = new Pointer(this, stage);
+    listen((name, event) => { if (this.pointer.key(name)) this.key(name, event); });
     const fit = () => { stage.style.transform = `scale(${Math.min(innerWidth / 1920, innerHeight / 1080)})`; };
     window.addEventListener('resize', fit);
     fit();
@@ -74,6 +78,7 @@ class App {
   }
 
   forget(message) {
+    this.libraries = null;
     this.save({ token: null, userId: null });
     this.reset(new SignIn(this, message));
   }
@@ -87,7 +92,7 @@ class App {
     // Covered pages are hidden, so the TV does not paint them behind a film.
     if (this.page && !page.overlay) this.page.node.style.visibility = 'hidden';
     this.pages.push(page);
-    stage.append(page.node);
+    stage.insertBefore(page.node, this.pointer.node);
     if (page.shown) page.shown(false);
     this.focus();
   }
@@ -106,6 +111,17 @@ class App {
   }
 
   openTitle(item) { this.open(new Title(this, item)); }
+  /** Menu at the top. Home stays underneath, so Back always returns to it. */
+  go(id) {
+    if (this.page.tab === id) { if (this.page.grid.move('down')) this.focus(); return; }
+    if (id === 'home') { this.close(); return; }
+    if (this.pages.length > 1) this.drop();
+    this.open(id === 'search' ? new Search(this) : new Library(this, this.libraries.find((l) => l.Id === id)));
+  }
+
+  /** Swaps the player for the next episode's. */
+  playNext(item) { this.drop(); this.play(item, { start: 0 }); }
+
   play(item, options) { this.open(new Player(this, item, options)); }
 
   ask(message, choices) {
@@ -122,16 +138,18 @@ class App {
     }]]);
   }
 
-  /** Marks the focused item and tells the page. */
-  focus() {
+  /** Marks the focused item and tells the page. Pointing at it (`still`) never scrolls. */
+  focus(still) {
     const page = this.page;
     const item = page && page.grid && page.grid.current;
     if (this.focused && (!item || this.focused !== item.node)) this.focused.classList.remove('focus');
     this.focused = item ? item.node : null;
-    if (!item) return;
-    item.node.classList.add('focus');
-    if (item.onFocus) item.onFocus();
-    if (page.layout) page.layout();
+    if (item) {
+      item.node.classList.add('focus');
+      if (item.onFocus && !(still && page.keepsHero && page.keepsHero())) item.onFocus();
+      if (page.layout && !still) page.layout();
+    }
+    this.pointer.update();
   }
 
   key(name, event) {

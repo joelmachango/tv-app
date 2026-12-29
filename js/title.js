@@ -8,6 +8,7 @@ export class Title {
     this.app = app;
     this.emby = app.emby;
     this.start = item;
+    this.wantsBack = true;
     this.hero = new Hero(app.emby);
     this.hero.show(item);
     this.actions = el('div', 'actions');
@@ -113,8 +114,8 @@ export class Title {
     const at = item.UserData ? seconds(item.UserData.PlaybackPositionTicks) : 0;
     const name = item.Type === 'Episode' ? ` ${episodeLabel(item)}` : '';
     const items = at
-      ? [button(`Resume${name} from ${clock(at)}`, () => this.play(item)), button('Start over', () => this.play(item, 0))]
-      : [button(`Play${name}`, () => this.play(item))];
+      ? [button(`Resume${name} from ${clock(at)}`, () => this.play(item), 'play'), button('Start over', () => this.play(item, 0))]
+      : [button(`Play${name}`, () => this.play(item), 'play')];
     const played = !!(item.UserData && item.UserData.Played);
     items.push(button(played ? 'Mark unwatched' : 'Mark watched', () => this.mark(item, !played)));
     items.forEach((i) => { i.onFocus = () => this.hero.show(item); });

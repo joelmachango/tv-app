@@ -9,11 +9,12 @@ export function el(tag, className, content) {
   return node;
 }
 
-export const button = (label, onOk) => ({ node: el('div', 'pill', label), onOk });
+export const button = (label, onOk, kind) => ({ node: el('div', `pill${kind ? ` ${kind}` : ''}`, label), onOk });
 
 const GAP = 40;
 const WIDE = { name: 'wide', width: 360, height: 370 };
 const TALL = { name: 'tall', width: 260, height: 560 };
+const WALL_STEP = 510;
 
 function drawCard(emby, item, shape) {
   const art = el('div', 'art');
@@ -45,7 +46,7 @@ export class Rail {
     this.cards.forEach((c, i) => { c.node.style.left = `${i * (base.width + GAP)}px`; this.track.append(c.node); });
     this.node = el('section', `row ${base.name}`, [title ? el('h2', '', title) : null, this.track]);
     this.height = base.height + (title ? 0 : -40);
-    this.row = { id, index: 0, items: this.cards.map((c) => ({ node: c.node, onOk: () => onOk(c.item), onFocus: () => onFocus && onFocus(c.item), item: c.item })) };
+    this.row = { id, index: 0, rail: true, items: this.cards.map((c) => ({ node: c.node, onOk: () => onOk(c.item), onFocus: () => onFocus && onFocus(c.item), item: c.item })) };
   }
 
   show(near) {
@@ -60,6 +61,38 @@ export class Rail {
       if (c.loaded || !c.source || i < first - 1 || i > first + perPage + 1) return;
       c.loaded = true;
       c.art.style.backgroundImage = `url("${c.source}")`;
+    });
+  }
+}
+
+/** Rows of posters. Far rows are hidden and give their pictures back to the TV. */
+export class Wall {
+  constructor({ emby, columns, gap = GAP, onOk }) {
+    Object.assign(this, { emby, columns, gap, onOk, rows: [], lines: [], node: el('div', 'wall tall') });
+  }
+
+  add(items) {
+    for (let i = 0; i < items.length; i += this.columns) {
+      const cards = items.slice(i, i + this.columns).map((item) => drawCard(this.emby, item, TALL));
+      cards.forEach((c, n) => { c.node.style.left = `${n * (TALL.width + this.gap)}px`; });
+      const line = el('div', 'wall-row', cards.map((c) => c.node));
+      line.style.top = `${this.lines.length * WALL_STEP}px`;
+      this.node.append(line);
+      this.lines.push({ line, cards });
+      this.rows.push({ index: 0, columns: true, items: cards.map((c) => ({ node: c.node, item: c.item, onOk: () => this.onOk(c.item) })) });
+    }
+  }
+
+  show(at) {
+    this.node.style.transform = `translateY(${-at * WALL_STEP}px)`;
+    this.lines.forEach(({ line, cards }, i) => {
+      const near = i >= at - 1 && i <= at + 2;
+      line.style.display = near ? '' : 'none';
+      cards.forEach((c) => {
+        if (near === c.loaded || !c.source) return;
+        c.loaded = near;
+        c.art.style.backgroundImage = near ? `url("${c.source}")` : '';
+      });
     });
   }
 }

@@ -21,9 +21,9 @@ function read() {
 class App {
   constructor() {
     this.saved = read();
-    // ?server=…&user=… fills in the sign-in form, so only the password is typed on the TV.
+    // #server=…&user=… (never sent to the host) or ?server=… fills in the sign-in form, so only the password is typed on the TV.
     if (!this.saved.token) {
-      const given = new URLSearchParams(location.search);
+      const given = new URLSearchParams(location.hash.slice(1) || location.search);
       if (given.get('server')) this.saved.server = given.get('server');
       if (given.get('user')) this.saved.userName = given.get('user');
     }

@@ -6,8 +6,8 @@ const CLIENT = 'Silo VIDAA';
 const VERSION = '0.1';
 const ROW_LIMIT = 20;
 const MAX_IN_FLIGHT = 4;
-// The server reads the whole film to find its subtitles: 27 seconds and more on the real one.
-const SUBTITLE_LIMIT = 4 * 60 * 1000;
+// The server reads the whole film to find its subtitles. A gateway may cut that off after 30 seconds.
+const SUBTITLE_LIMIT = 40 * 1000;
 // Never add MediaStreams here: on lists it made our server stall for 30 seconds.
 export const CARD_FIELDS =
   'Overview,Genres,ProductionYear,OfficialRating,CommunityRating,RunTimeTicks,PremiereDate';

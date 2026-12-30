@@ -1,16 +1,18 @@
 import { button, el } from './ui.js';
 import { Grid } from './focus.js';
 import { clock, metaLine, seconds } from './format.js';
-import { cueAt, parseVtt, pickSubtitle } from './subtitles.js';
+import { cueAt, parseVtt, pickSubtitle, plainText } from './subtitles.js';
 import { chooseStream, CONVERT, detect, deviceProfile, isTextSubtitle, ORIGINAL, parseAgent, playbackRequest, REPACKAGE, startLevel } from './profile.js';
 
 const REPORT_EVERY = 10000;
 const START_LIMIT = 25000; // A file that shows no picture by then counts as failed.
 const NEXT_AT = 25; // Seconds before the end when the next episode is offered.
-const SUBTITLE_WAITS = [0, 5000, 20000]; // Pauses before each try. One try may itself take minutes.
 const REFUSED_TRIES = 8; // One stream per account: the last one can count for a minute after it closed.
 const SIZES = ['Small', 'Medium', 'Large'];
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// A shared server can take a while over the first piece after a jump.
+const RETRY = { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 };
+const PATIENT = { default: { maxTimeToFirstByteMs: 28000, maxLoadTimeMs: 120000, timeoutRetry: RETRY, errorRetry: RETRY } };
 const HOW = { [ORIGINAL]: 'Original file', [REPACKAGE]: 'Repackaged by the server', [CONVERT]: 'Converted by the server' };
 
 export function deviceCaps() {
@@ -66,7 +68,8 @@ export class Player {
     on('play', () => { this.playLabel(); if (this.started) { this.say(''); this.progress('unpause'); } });
     on('seeked', () => { if (this.started) { if (!this.video.paused) this.say(''); this.progress('timeupdate'); } });
     on('timeupdate', () => {
-      if (!this.started || this.target != null) return;
+      // Closing a stream resets the clock to 0; that is not where the viewer was.
+      if (!this.started || !this.play || this.target != null) return;
       if (!this.video.seeking) this.position = this.video.currentTime;
       this.draw();
       this.offerNext();
@@ -107,9 +110,12 @@ export class Player {
         if (this.prefs.on) this.subtitle = pickSubtitle(this.subtitles, this.prefs.language);
       }
       const burn = this.subtitle && !isTextSubtitle(this.subtitle) ? this.subtitle.Index : null;
-      const level = Math.max(this.level, startLevel({ defaultAudio: this.defaultAudio, audioIndex: this.audioIndex, burnSubtitle: burn }));
+      const inStream = burn == null ? this.inStream : null;
+      this.streamCues = [];
+      if (inStream && this.subtitle === inStream) this.cues = this.streamCues;
+      const level = Math.max(this.level, inStream ? REPACKAGE : ORIGINAL, startLevel({ defaultAudio: this.defaultAudio, audioIndex: this.audioIndex, burnSubtitle: burn }));
       const info = await this.emby.playbackInfo(this.item.Id, playbackRequest({
-        userId: this.emby.userId, sourceId: this.source.Id, audioIndex: this.audioIndex, burnSubtitle: burn, level, caps: this.caps,
+        userId: this.emby.userId, sourceId: this.source.Id, audioIndex: this.audioIndex, burnSubtitle: burn, streamSubtitle: inStream ? inStream.Index : null, level, caps: this.caps,
       }));
       if (run !== this.run) return;
       const source = (info.MediaSources || []).find((s) => s.Id === this.source.Id) || (info.MediaSources || [])[0];
@@ -154,17 +160,45 @@ export class Player {
       return;
     }
     // A short buffer keeps the server from encoding far ahead of the viewer.
-    const hls = new window.Hls({ startPosition: this.position, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30 });
+    const hls = new window.Hls({ startPosition: this.position, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, renderTextTracksNatively: false, fragLoadPolicy: PATIENT });
     this.hls = hls;
+    if (this.inStream) this.readStreamText(hls);
     hls.on(window.Hls.Events.ERROR, (event, data) => { if (data.fatal && this.hls === hls) this.failed(); });
     hls.loadSource(url);
     hls.attachMedia(this.video);
     this.begin();
   }
 
+  /**
+   * Collects the subtitle pieces hls.js loads around the viewer's position. The
+   * track is switched on in begun(): any sooner and hls.js asks for the start of
+   * the film, which pulls the server's encoder away from where the video is.
+   */
+  readStreamText(hls) {
+    const cues = this.streamCues;
+    const seen = {};
+    const { Events } = window.Hls;
+    hls.on(Events.CUES_PARSED, (event, data) => data.cues.forEach((c) => {
+      const text = plainText(c.text);
+      const key = `${c.startTime.toFixed(2)} ${text}`;
+      if (!text || seen[key]) return;
+      seen[key] = true;
+      cues.push({ start: c.startTime, end: c.endTime, text });
+    }));
+  }
+
   /** The TV refused the stream: try the next, costlier delivery. */
   async failed() {
     if (this.leaving || !this.play) return;
+    if (this.inStream && !this.streamTextWorked) {
+      // The film matters more than its subtitles: back to how it played before.
+      this.inStream = null;
+      this.noStreamText = true;
+      this.dropSubtitle();
+      await this.stop();
+      if (!this.leaving) this.load();
+      return;
+    }
     if (this.usedLevel >= CONVERT) { await this.stop(); this.giveUp('This TV could not play the video.'); return; }
     this.level = this.usedLevel + 1;
     await this.stop();
@@ -285,7 +319,8 @@ export class Player {
   /** Runs once the picture is moving, so nothing here delays the start. */
   begun() {
     this.refused = 0;
-    if (this.subtitle && isTextSubtitle(this.subtitle) && !this.cues.length && this.fetching !== this.subtitle) this.fetchCues(this.subtitle);
+    if (this.inStream && this.hls) { this.streamTextWorked = true; if (this.hls.subtitleTrack !== 0) this.hls.subtitleTrack = 0; }
+    if (this.subtitle && isTextSubtitle(this.subtitle) && this.subtitle !== this.inStream && !this.cues.length && this.fetching !== this.subtitle) this.fetchCues(this.subtitle);
     if (this.asked) return;
     this.asked = true;
     this.nextTimer = setTimeout(() => {
@@ -444,42 +479,51 @@ export class Player {
     return this.setSubtitle(stream);
   }
 
+  /**
+   * Asks for the whole text at once, which keeps the original file playing. The
+   * server must read the entire film for that; when it cannot in time, the
+   * stream is reopened with the text delivered in pieces beside the video.
+   */
   async fetchCues(stream) {
     this.fetching = stream;
-    const wanted = () => this.subtitle === stream && !this.leaving;
-    for (const wait of SUBTITLE_WAITS) {
-      if (wait) await pause(wait);
-      if (!wanted()) return;
-      this.note.textContent = 'Loading subtitles… this can take a minute or two';
-      try {
-        const cues = parseVtt(await this.emby.subtitle(this.item.Id, this.source.Id, stream.Index));
-        if (!wanted()) return;
-        if (cues.length) { this.cues = cues; this.note.textContent = ''; this.fetching = null; this.draw(); return; }
-      } catch (error) { /* Try again after the next wait. */ }
-    }
-    if (!wanted()) return;
+    this.note.textContent = 'Loading subtitles…';
+    let cues = [];
+    try { cues = parseVtt(await this.emby.subtitle(this.item.Id, this.source.Id, stream.Index)); } catch (error) { /* Handled below. */ }
+    if (this.fetching !== stream) return;
     this.fetching = null;
+    this.note.textContent = '';
+    if (this.subtitle !== stream || this.leaving) return;
+    if (cues.length) { this.cues = cues; this.draw(); return; }
+    if (!this.play || this.noStreamText) { this.dropSubtitle(); return; }
+    this.inStream = stream;
+    await this.restart('Adding subtitles…');
+  }
+
+  dropSubtitle() {
     this.subtitle = null;
+    this.cues = [];
     this.note.textContent = 'Subtitles could not be loaded.';
-    setTimeout(() => { this.note.textContent = ''; }, 4000);
+    setTimeout(() => { this.note.textContent = ''; }, 5000);
   }
 
   async setSubtitle(stream) {
     const burned = (s) => !!s && !isTextSubtitle(s);
-    const reload = burned(this.subtitle) || burned(stream);
+    const swap = !!this.inStream && !!stream && stream !== this.inStream;
+    const reload = burned(this.subtitle) || burned(stream) || swap;
+    if (swap) this.inStream = burned(stream) ? null : stream;
     this.subtitle = stream;
-    this.cues = [];
     this.fetching = null;
     this.note.textContent = '';
+    this.cues = stream && stream === this.inStream && !reload ? this.streamCues : [];
     this.draw();
     if (reload) this.restart();
-    if (!stream || burned(stream)) return;
+    if (!stream || burned(stream) || stream === this.inStream) return;
     await this.fetchCues(stream);
   }
 
-  async restart() {
+  async restart(text = 'Loading…') {
     this.run++;
-    this.say('Loading…');
+    this.say(text);
     await this.stop();
     if (!this.leaving) this.load();
   }

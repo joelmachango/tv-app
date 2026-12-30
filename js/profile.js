@@ -88,11 +88,17 @@ export function deviceProfile(caps, level) {
 }
 
 /** The PlaybackInfo body. Subtitles drawn by the app are not mentioned to Emby. */
-export function playbackRequest({ userId, sourceId, audioIndex, burnSubtitle, level, caps }) {
+export function playbackRequest({ userId, sourceId, audioIndex, burnSubtitle, streamSubtitle, level, caps }) {
+  const profile = deviceProfile(caps, level);
+  if (streamSubtitle != null) {
+    // Text sent in small pieces beside the video, for films too big to be searched in one request.
+    profile.TranscodingProfiles[0].ManifestSubtitles = 'vtt';
+    profile.SubtitleProfiles = [{ Format: 'vtt', Method: 'Hls' }].concat(profile.SubtitleProfiles.filter((s) => s.Method === 'Encode'));
+  }
   const body = {
     UserId: userId,
     MediaSourceId: sourceId,
-    SubtitleStreamIndex: burnSubtitle == null ? -1 : burnSubtitle,
+    SubtitleStreamIndex: burnSubtitle != null ? burnSubtitle : streamSubtitle != null ? streamSubtitle : -1,
     // 1080p at 10 Mbps is the same step Android TV's quality menu offers.
     MaxStreamingBitrate: level === CONVERT ? 10000000 : MAX_BITRATE,
     EnableDirectPlay: level === ORIGINAL,
@@ -101,7 +107,7 @@ export function playbackRequest({ userId, sourceId, audioIndex, burnSubtitle, le
     AllowVideoStreamCopy: level !== CONVERT,
     AllowAudioStreamCopy: true,
     AutoOpenLiveStream: false,
-    DeviceProfile: deviceProfile(caps, level),
+    DeviceProfile: profile,
   };
   if (audioIndex != null) body.AudioStreamIndex = audioIndex;
   return body;

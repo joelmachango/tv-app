@@ -11,7 +11,13 @@ const REFUSED_TRIES = 8; // One stream per account: the last one can count for a
 const SIZES = ['Small', 'Medium', 'Large'];
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 // Measured on a Hisense A7: its browser holds about 40 seconds of 7 Mbps video, then refuses more.
-const BUFFER = { maxBufferLength: 20, maxMaxBufferLength: 20, backBufferLength: 6 };
+// A quarter is left free: a jump needs room before the old part is cleared.
+const ROOM = 26e6 * 8;
+function bufferFor(bitrate) {
+  const total = ROOM / (bitrate || 8e6);
+  const ahead = Math.round(Math.max(8, Math.min(20, total * 0.75)));
+  return { maxBufferLength: ahead, maxMaxBufferLength: ahead, frontBufferFlushThreshold: ahead, backBufferLength: Math.round(Math.max(2, Math.min(6, total * 0.2))) };
+}
 const FROZEN_AFTER = 20; // Seconds without movement before the stream is opened again.
 const MAX_REVIVALS = 3;
 // A shared server can take a while over the first piece after a jump.
@@ -114,6 +120,8 @@ export class Player {
         this.defaultAudio = first && first.Index;
         this.audioIndex = this.defaultAudio;
         if (this.prefs.on) this.subtitle = pickSubtitle(this.subtitles, this.prefs.language);
+        // Known from last time: do not wait half a minute for the server to fail again.
+        if (this.subtitle && isTextSubtitle(this.subtitle) && this.slowText.includes(this.item.Id)) this.inStream = this.subtitle;
       }
       const burn = this.subtitle && !isTextSubtitle(this.subtitle) ? this.subtitle.Index : null;
       const inStream = burn == null ? this.inStream : null;
@@ -169,7 +177,7 @@ export class Player {
       return;
     }
     // A short buffer keeps the server from encoding far ahead of the viewer.
-    const hls = new window.Hls({ startPosition: this.position, ...BUFFER, renderTextTracksNatively: false, fragLoadPolicy: PATIENT });
+    const hls = new window.Hls({ startPosition: this.position, ...bufferFor(this.source.Bitrate), renderTextTracksNatively: false, fragLoadPolicy: PATIENT });
     this.hls = hls;
     if (this.inStream) this.readStreamText(hls);
     hls.on(window.Hls.Events.ERROR, (event, data) => { if (data.fatal && this.hls === hls) this.failed(); });
@@ -203,6 +211,7 @@ export class Player {
       // The film matters more than its subtitles: back to how it played before.
       this.inStream = null;
       this.noStreamText = true;
+      this.app.save({ slowText: this.slowText.filter((id) => id !== this.item.Id) });
       this.dropSubtitle();
       await this.stop();
       if (!this.leaving) this.load();
@@ -347,7 +356,10 @@ export class Player {
   /** Runs once the picture is moving, so nothing here delays the start. */
   begun() {
     this.refused = 0;
-    if (this.inStream && this.hls) { this.streamTextWorked = true; if (this.hls.subtitleTrack !== 0) this.hls.subtitleTrack = 0; }
+    if (this.inStream && this.hls) {
+      this.streamTextWorked = true;
+      if (!this.slowText.includes(this.item.Id)) this.app.save({ slowText: this.slowText.concat(this.item.Id).slice(-50) });
+      if (this.hls.subtitleTrack !== 0) this.hls.subtitleTrack = 0; }
     if (this.subtitle && isTextSubtitle(this.subtitle) && this.subtitle !== this.inStream && !this.cues.length && this.fetching !== this.subtitle) this.fetchCues(this.subtitle);
     if (this.asked) return;
     this.asked = true;
@@ -494,6 +506,8 @@ export class Player {
     this.layout = null;
     this.app.focus();
   }
+
+  get slowText() { return this.app.saved.slowText || []; }
 
   /** Kept on this TV for the next title. */
   remember(change) {

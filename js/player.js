@@ -10,6 +10,10 @@ const NEXT_AT = 25; // Seconds before the end when the next episode is offered.
 const REFUSED_TRIES = 8; // One stream per account: the last one can count for a minute after it closed.
 const SIZES = ['Small', 'Medium', 'Large'];
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// Measured on a Hisense A7: its browser holds about 40 seconds of 7 Mbps video, then refuses more.
+const BUFFER = { maxBufferLength: 20, maxMaxBufferLength: 20, backBufferLength: 6 };
+const FROZEN_AFTER = 20; // Seconds without movement before the stream is opened again.
+const MAX_REVIVALS = 3;
 // A shared server can take a while over the first piece after a jump.
 const RETRY = { maxNumRetry: 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 };
 const PATIENT = { default: { maxTimeToFirstByteMs: 28000, maxLoadTimeMs: 120000, timeoutRetry: RETRY, errorRetry: RETRY } };
@@ -33,6 +37,8 @@ export class Player {
     this.run = 0;
     this.wantsBack = true;
     this.refused = 0;
+    this.revivals = 0;
+    this.smooth = 0;
     this.prefs = { on: true, language: 'eng', size: 'Medium', ...app.saved.subtitles };
 
     // Outside the scaled stage and under it: some TVs draw video on a layer
@@ -134,7 +140,10 @@ export class Player {
       else this.openHls(this.emby.offeredUrl(stream.url));
       this.startTimer = setTimeout(() => this.failed(), START_LIMIT);
       this.emby.report('', this.play, this.position, { AudioStreamIndex: this.audioIndex, SubtitleStreamIndex: this.subtitle ? this.subtitle.Index : -1, IsPaused: false }).catch(() => {});
-      this.reporter = setInterval(() => { if (!this.video.paused) this.progress('timeupdate'); }, REPORT_EVERY);
+      // Also while paused, or the server ends the stream after a minute.
+      this.reporter = setInterval(() => this.progress('timeupdate'), REPORT_EVERY);
+      this.still = 0;
+      this.watcher = setInterval(() => this.watch(), 2000);
     } catch (error) {
       if (run === this.run) this.giveUp(error.message);
     }
@@ -160,7 +169,7 @@ export class Player {
       return;
     }
     // A short buffer keeps the server from encoding far ahead of the viewer.
-    const hls = new window.Hls({ startPosition: this.position, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, renderTextTracksNatively: false, fragLoadPolicy: PATIENT });
+    const hls = new window.Hls({ startPosition: this.position, ...BUFFER, renderTextTracksNatively: false, fragLoadPolicy: PATIENT });
     this.hls = hls;
     if (this.inStream) this.readStreamText(hls);
     hls.on(window.Hls.Events.ERROR, (event, data) => { if (data.fatal && this.hls === hls) this.failed(); });
@@ -205,6 +214,24 @@ export class Player {
     if (!this.leaving) this.load();
   }
 
+  /** Opens the stream again, at the same place, when the picture has frozen. */
+  watch() {
+    const at = this.video.currentTime;
+    const waiting = this.started && this.play && !this.video.paused && this.target == null;
+    const moved = Math.abs(at - (this.lastAt || 0)) > 0.3;
+    this.lastAt = at;
+    if (!waiting || moved) {
+      this.still = 0;
+      if (waiting && ++this.smooth > 30) this.revivals = 0;
+      return;
+    }
+    this.still += 2;
+    this.smooth = 0;
+    if (this.still < FROZEN_AFTER || this.revivals >= MAX_REVIVALS) return;
+    this.revivals++;
+    this.restart('Reconnecting…');
+  }
+
   giveUp(message) {
     this.stop();
     this.started = false;
@@ -226,6 +253,7 @@ export class Player {
     if (!play) return;
     this.play = null;
     clearInterval(this.reporter);
+    clearInterval(this.watcher);
     clearTimeout(this.startTimer);
     clearTimeout(this.seekTimer);
     if (this.target != null) { this.position = this.target; this.target = null; }

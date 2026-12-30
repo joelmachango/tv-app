@@ -6,6 +6,8 @@ const CLIENT = 'Silo VIDAA';
 const VERSION = '0.1';
 const ROW_LIMIT = 20;
 const MAX_IN_FLIGHT = 4;
+// The server reads the whole film to find its subtitles: 27 seconds and more on the real one.
+const SUBTITLE_LIMIT = 4 * 60 * 1000;
 // Never add MediaStreams here: on lists it made our server stall for 30 seconds.
 export const CARD_FIELDS =
   'Overview,Genres,ProductionYear,OfficialRating,CommunityRating,RunTimeTicks,PremiereDate';
@@ -60,7 +62,7 @@ export class Emby {
   async send(method, path, query, body, options = {}) {
     if (!options.keepalive) await this.slot();
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 30000);
+    const timer = setTimeout(() => abort.abort(), options.timeout || 30000);
     try {
       const reply = await this.fetch(this.url(path, query), {
         method,
@@ -200,7 +202,7 @@ export class Emby {
   }
 
   subtitle(id, sourceId, index) {
-    return this.send('GET', `/Videos/${id}/${sourceId}/Subtitles/${index}/0/Stream.vtt`, {}, undefined, { text: true });
+    return this.send('GET', `/Videos/${id}/${sourceId}/Subtitles/${index}/0/Stream.vtt`, {}, undefined, { text: true, timeout: SUBTITLE_LIMIT });
   }
 
   /** kind: '' (start), '/Progress' or '/Stopped'. */

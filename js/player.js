@@ -7,7 +7,7 @@ import { chooseStream, CONVERT, detect, deviceProfile, isTextSubtitle, ORIGINAL,
 const REPORT_EVERY = 10000;
 const START_LIMIT = 25000; // A file that shows no picture by then counts as failed.
 const NEXT_AT = 25; // Seconds before the end when the next episode is offered.
-const SUBTITLE_WAITS = [0, 5000, 10000, 20000]; // The first request often fails while the server digs them out of the file.
+const SUBTITLE_WAITS = [0, 5000, 20000]; // Pauses before each try. One try may itself take minutes.
 const REFUSED_TRIES = 8; // One stream per account: the last one can count for a minute after it closed.
 const SIZES = ['Small', 'Medium', 'Large'];
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -450,7 +450,7 @@ export class Player {
     for (const wait of SUBTITLE_WAITS) {
       if (wait) await pause(wait);
       if (!wanted()) return;
-      this.note.textContent = 'Loading subtitles…';
+      this.note.textContent = 'Loading subtitles… this can take a minute or two';
       try {
         const cues = parseVtt(await this.emby.subtitle(this.item.Id, this.source.Id, stream.Index));
         if (!wanted()) return;
